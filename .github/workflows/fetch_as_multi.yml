@@ -2,8 +2,12 @@ name: Fetch AS Prefixes
 
 on:
   schedule:
-    - cron: "0 */2 * * *" # Каждые 12 часов
+    - cron: "0 */12 * * *" # Каждые 12 часов
   workflow_dispatch: # Ручной запуск
+
+concurrency:
+  group: fetch-as-prefixes-${{ github.ref }}
+  queue: max
 
 jobs:
   fetch-prefixes:
@@ -102,10 +106,9 @@ jobs:
             ["retn"]="57304 29740 198947"
           )
 
-          # Группы, исключаемые только из общих файлов all_providers*.
+          # Эти группы не попадают в общие файлы all_providers*.
           declare -A EXCLUDED_GROUPS=(
             [riot_games]=1
-            [blizzard]=1
           )
 
           mkdir -p AS_IP-CIDR
@@ -121,7 +124,6 @@ jobs:
           : > "$all_global"
           : > "$all_global_v4"
           : > "$all_global_v6"
-
           : > "$all_white"
           : > "$all_white_v4"
           : > "$all_white_v6"
@@ -171,7 +173,7 @@ jobs:
             done
           done
 
-          echo "=== Скачивание WHITE_AS_GROUPS ==="
+          echo "=== ФАЗА 2: Параллельное скачивание WHITE_AS_GROUPS ==="
 
           for group in "${!WHITE_AS_GROUPS[@]}"; do
             for asn in ${WHITE_AS_GROUPS[$group]}; do
@@ -216,7 +218,7 @@ jobs:
           wait
           echo "Все префиксы скачаны во временные файлы."
 
-          echo "=== ФАЗА 2: Сборка файлов AS_GROUPS ==="
+          echo "=== ФАЗА 3: Сборка файлов AS_GROUPS ==="
 
           for group in "${!AS_GROUPS[@]}"; do
             combined="AS_IP-CIDR/${group}_all.txt"
@@ -266,7 +268,7 @@ jobs:
           sort -u "$all_global_v4" -o "$all_global_v4"
           sort -u "$all_global_v6" -o "$all_global_v6"
 
-          echo "=== ФАЗА 3: Сборка общих white-файлов ==="
+          echo "=== ФАЗА 4: Сборка общих white-файлов ==="
 
           for group in "${!WHITE_AS_GROUPS[@]}"; do
             for asn in ${WHITE_AS_GROUPS[$group]}; do
@@ -284,7 +286,7 @@ jobs:
           sort -u "$all_white_v4" -o "$all_white_v4"
           sort -u "$all_white_v6" -o "$all_white_v6"
 
-          echo "=== ФАЗА 4: Очистка единичных файлов ==="
+          echo "=== ФАЗА 5: Очистка единичных файлов ==="
 
           find AS_IP-CIDR/ -type f \
             ! -name "*_all*" \
@@ -300,7 +302,7 @@ jobs:
         run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
-          git add AS_IP-CIDR || true
+          git add AS_IP-CIDR
 
           if git diff --cached --quiet; then
             echo "Изменений не обнаружено. Пропускаем коммит."
@@ -308,4 +310,7 @@ jobs:
           fi
 
           git commit -m "Update AS prefix lists"
-          git push origin HEAD:${{ github.ref_name }}
+
+          git fetch origin "$GITHUB_REF_NAME"
+          git rebase FETCH_HEAD
+          git push origin "HEAD:$GITHUB_REF_NAME"
