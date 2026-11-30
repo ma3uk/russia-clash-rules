@@ -2,7 +2,7 @@ name: Fetch AS Prefixes
 
 on:
   schedule:
-    - cron: "0 */2 * * *" # Каждые 12 часов
+    - cron: "0 */2 * * *" # Каждые 2 часа
   workflow_dispatch: # Ручной запуск
 
 concurrency:
