@@ -1,8 +1,9 @@
 name: Fetch AS Prefixes
+
 on:
   schedule:
-    - cron: "0 */12 * * *"   # Каждые 12 часов
-  workflow_dispatch:         # Ручной запуск
+    - cron: "0 */12 * * *" # Каждые 12 часов
+  workflow_dispatch: # Ручной запуск
 
 jobs:
   fetch-prefixes:
@@ -59,6 +60,7 @@ jobs:
             ["facebook"]="32934 54115 63293 34825 149642"
             ["nforce"]="43350 64437 200415"
             ["blizzard"]="57976 32163 55497"
+            ["riot_games"]="6507 38118 62830"
             ["m247"]="9009 16247 25799"
             ["dreamhost"]="26347"
             ["a2hosting"]="55293"
@@ -71,6 +73,12 @@ jobs:
             ["ggc_ru"]="48858 9049 51645 12389 34892 42610 57304 8359 48176 3216 12714 31133 20485 24955 28840 31200 25478 51369 8402 20764 25513 12668 47895 44267 44724 47626 48166 48084 48573 47551"
           )
 
+          # Группы, исключаемые только из общих файлов all_providers*.
+          # Их индивидуальные и групповые файлы по-прежнему создаются.
+          declare -A EXCLUDED_GROUPS=(
+            [riot_games]=1
+          )
+
           mkdir -p AS_IP-CIDR
 
           all_global="AS_IP-CIDR/all_providers.txt"
@@ -81,14 +89,13 @@ jobs:
           : > "$all_global_v4"
           : > "$all_global_v6"
 
-          MAX_JOBS=5   # Оптимальный лимит для обхода банов RIPE API
+          MAX_JOBS=5
           pids=()
 
           echo "=== ФАЗА 1: Параллельное скачивание данных ==="
-          
+
           for group in "${!AS_GROUPS[@]}"; do
             for asn in ${AS_GROUPS[$group]}; do
-              
               (
                 url="https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS${asn}"
                 json=$(curl -s --max-time 15 --retry 3 --retry-delay 2 "$url")
@@ -105,13 +112,12 @@ jobs:
                 echo "$json" | jq -r '.data.prefixes[].prefix' | sort -u > "$as_file"
                 grep -E '^[0-9]+\.' "$as_file" | sort -u > "$as_file_v4" || true
                 grep -E '^[0-9a-fA-F:]+:' "$as_file" | sort -u > "$as_file_v6" || true
-                
+
                 echo "  [ОК] Скачан AS$asn для группы $group"
               ) &
 
               pids+=($!)
 
-              # Надежный CI-менеджер потоков через PID-массив
               while [[ ${#pids[@]} -ge $MAX_JOBS ]]; do
                 still_running=()
                 for pid in "${pids[@]}"; do
@@ -120,12 +126,11 @@ jobs:
                   fi
                 done
                 pids=("${still_running[@]}")
-                
+
                 if [[ ${#pids[@]} -ge $MAX_JOBS ]]; then
                   sleep 0.2
                 fi
               done
-
             done
           done
 
@@ -150,17 +155,26 @@ jobs:
 
               if [[ -f "$as_file" ]]; then
                 cat "$as_file" >> "$combined"
-                [[ "$group" != "blocked_asn" ]] && cat "$as_file" >> "$all_global"
+
+                if [[ "$group" != "blocked_asn" && -z "${EXCLUDED_GROUPS[$group]:-}" ]]; then
+                  cat "$as_file" >> "$all_global"
+                fi
               fi
 
               if [[ -f "$as_file_v4" ]]; then
                 cat "$as_file_v4" >> "$combined_v4"
-                [[ "$group" != "blocked_asn" ]] && cat "$as_file_v4" >> "$all_global_v4"
+
+                if [[ "$group" != "blocked_asn" && -z "${EXCLUDED_GROUPS[$group]:-}" ]]; then
+                  cat "$as_file_v4" >> "$all_global_v4"
+                fi
               fi
 
               if [[ -f "$as_file_v6" ]]; then
                 cat "$as_file_v6" >> "$combined_v6"
-                [[ "$group" != "blocked_asn" ]] && cat "$as_file_v6" >> "$all_global_v6"
+
+                if [[ "$group" != "blocked_asn" && -z "${EXCLUDED_GROUPS[$group]:-}" ]]; then
+                  cat "$as_file_v6" >> "$all_global_v6"
+                fi
               fi
             done
 
@@ -174,7 +188,6 @@ jobs:
           sort -u "$all_global_v6" -o "$all_global_v6"
 
           echo "=== ФАЗА 3: Очистка единичных файлов ==="
-          # Удаляет промежуточные файлы AS, оставляя только чистые итоговые отчеты
           find AS_IP-CIDR/ -type f ! -name "*_all*" ! -name "all_providers*" -delete
 
           echo "Все глобальные файлы успешно сгенерированы."
@@ -186,12 +199,11 @@ jobs:
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add AS_IP-CIDR || true
-          
+
           if git diff --cached --quiet; then
             echo "Изменений не обнаружено. Пропускаем коммит."
             exit 0
           fi
-          
+
           git commit -m "Update AS prefix lists (multi-threaded, PID-managed)"
-          # Безопасный пуш с явным указанием активной ветки воркфлоу
           git push origin HEAD:${{ github.ref_name }}
