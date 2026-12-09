@@ -9,6 +9,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Disable Python stdout buffering so logs stream in real time in GitHub Actions
+  PYTHONUNBUFFERED: "1"
+
 jobs:
   fetch-prefixes:
     name: Fetch AS Prefixes
@@ -22,15 +26,25 @@ jobs:
 
       - name: Fetch prefixes for AS list
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import bisect
           import concurrent.futures
+          import datetime
           import ipaddress
           import json
           import os
           import sys
+          import threading
           import time
           import urllib.request
+
+          LOG_LOCK = threading.Lock()
+
+          def log(msg, error=False):
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+              stream = sys.stderr if error else sys.stdout
+              with LOG_LOCK:
+                  print(f"[{ts} UTC] {msg}", file=stream, flush=True)
 
           OUTPUT_DIR = "AS_IP-CIDR"
           os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -119,7 +133,31 @@ jobs:
 
           EXCLUDED_GROUPS = {"riot_games", "blocked_asn"}
 
+          log("=== ЭТАП 1/4: Подготовка и дедупликация списков ASN ===")
+          excluded_asns = set()
+          for group in EXCLUDED_GROUPS:
+              if group in AS_GROUPS:
+                  excluded_asns.update(AS_GROUPS[group].split())
+              if group in WHITE_AS_GROUPS:
+                  excluded_asns.update(WHITE_AS_GROUPS[group].split())
+
+          white_asns = set()
+          for group, raw in WHITE_AS_GROUPS.items():
+              if group not in EXCLUDED_GROUPS:
+                  white_asns.update(raw.split())
+          white_asns -= excluded_asns
+
+          unique_asns = set(excluded_asns) | set(white_asns)
+          for raw in AS_GROUPS.values():
+              unique_asns.update(raw.split())
+
+          total_asns = len(unique_asns)
+          log(f"Всего уникальных ASN: {total_asns} (white: {len(white_asns)}, excluded: {len(excluded_asns)})")
+
+          completed_count = 0
+
           def fetch_asn(asn, retries=4):
+              global completed_count
               url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn}"
               req = urllib.request.Request(url, headers={"User-Agent": "as-prefix-fetcher/1.0"})
               for attempt in range(1, retries + 1):
@@ -142,10 +180,18 @@ jobs:
                                   v6.add(net)
                           except ValueError:
                               continue
+                      with LOG_LOCK:
+                          completed_count += 1
+                          idx = completed_count
+                      if idx % 20 == 0 or idx == total_asns:
+                          log(f"  [{idx}/{total_asns}] Загружено ASN (последний: AS{asn} -> {len(v4)} IPv4, {len(v6)} IPv6)")
                       return asn, v4, v6, True
                   except Exception as exc:
                       if attempt == retries:
-                          print(f"  [ПРОПУСК] AS{asn}: {exc}", file=sys.stderr)
+                          with LOG_LOCK:
+                              completed_count += 1
+                              idx = completed_count
+                          log(f"  ⚠️ [{idx}/{total_asns}] ПРОПУСК AS{asn}: {exc}", error=True)
                           return asn, set(), set(), False
                       time.sleep(2 * attempt)
 
@@ -154,22 +200,22 @@ jobs:
                   if nets:
                       f.write("\n".join(sorted(str(n) for n in nets)) + "\n")
 
-          def subtract_networks(global_nets, white_nets):
-              if not global_nets or not white_nets:
+          def subtract_networks(global_nets, excluded_nets):
+              if not global_nets or not excluded_nets:
                   return set(global_nets)
 
-              collapsed_white = list(ipaddress.collapse_addresses(white_nets))
-              white_starts = [w.network_address for w in collapsed_white]
+              collapsed_excluded = list(ipaddress.collapse_addresses(excluded_nets))
+              excluded_starts = [w.network_address for w in collapsed_excluded]
               result = set()
 
               for net in global_nets:
-                  idx = bisect.bisect_right(white_starts, net.network_address)
+                  idx = bisect.bisect_right(excluded_starts, net.network_address)
                   if idx > 0:
                       idx -= 1
 
                   pending = [net]
-                  while idx < len(collapsed_white) and collapsed_white[idx].network_address <= net.broadcast_address:
-                      w = collapsed_white[idx]
+                  while idx < len(collapsed_excluded) and collapsed_excluded[idx].network_address <= net.broadcast_address:
+                      w = collapsed_excluded[idx]
                       idx += 1
                       if w.broadcast_address < net.network_address:
                           continue
@@ -190,20 +236,18 @@ jobs:
 
               return result
 
-          white_asns = set()
-          for raw in WHITE_AS_GROUPS.values():
-              white_asns.update(raw.split())
-
-          unique_asns = set(white_asns)
-          for raw in AS_GROUPS.values():
-              unique_asns.update(raw.split())
-
-          print(f"Уникальных ASN для скачивания: {len(unique_asns)}")
-
+          log("=== ЭТАП 2/4: Скачивание префиксов из RIPEstat API ===")
           asn_cache = {}
           with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
               for asn, v4, v6, ok in pool.map(fetch_asn, sorted(unique_asns)):
                   asn_cache[asn] = (v4, v6, ok)
+
+          log("=== ЭТАП 3/4: Сборка файлов отдельных AS-групп ===")
+          excluded_v4, excluded_v6 = set(), set()
+          for asn in excluded_asns:
+              v4, v6, _ = asn_cache[asn]
+              excluded_v4.update(v4)
+              excluded_v6.update(v6)
 
           all_white_v4, all_white_v6 = set(), set()
           for asn in white_asns:
@@ -219,8 +263,7 @@ jobs:
                   v4, v6, _ = asn_cache[asn]
                   g_v4.update(v4)
                   g_v6.update(v6)
-                  # Exclude ASNs present in WHITE_AS_GROUPS (e.g. overlapping ASNs in ggc_ru) from all_providers*
-                  if group not in EXCLUDED_GROUPS and asn not in white_asns:
+                  if group not in EXCLUDED_GROUPS and asn not in white_asns and asn not in excluded_asns:
                       all_global_v4.update(v4)
                       all_global_v6.update(v6)
 
@@ -228,36 +271,43 @@ jobs:
                   write_list(os.path.join(OUTPUT_DIR, f"{group}_all.txt"), g_v4 | g_v6)
                   write_list(os.path.join(OUTPUT_DIR, f"{group}_all_v4.txt"), g_v4)
                   write_list(os.path.join(OUTPUT_DIR, f"{group}_all_v6.txt"), g_v6)
+                  log(f"  ✅ {group}_all: {len(g_v4)} IPv4, {len(g_v6)} IPv6")
               else:
-                  print(f"  [ВНИМАНИЕ] Группа {group} пуста — старые файлы сохранены", file=sys.stderr)
+                  log(f"  ⚠️ Группа {group} пуста — старые файлы сохранены", error=True)
 
-          # Guarantee zero IP/CIDR overlap with WHITE_AS_GROUPS in all_providers*
-          all_global_v4 = subtract_networks(all_global_v4, all_white_v4)
-          all_global_v6 = subtract_networks(all_global_v6, all_white_v6)
+          log("=== ЭТАП 4/4: Фильтрация исключений и генерация общих списков ===")
+          all_white_v4 = subtract_networks(all_white_v4, excluded_v4)
+          all_white_v6 = subtract_networks(all_white_v6, excluded_v6)
+
+          all_global_v4 = subtract_networks(all_global_v4, all_white_v4 | excluded_v4)
+          all_global_v6 = subtract_networks(all_global_v6, all_white_v6 | excluded_v6)
 
           if all_global_v4 or all_global_v6:
               write_list(os.path.join(OUTPUT_DIR, "all_providers.txt"), all_global_v4 | all_global_v6)
               write_list(os.path.join(OUTPUT_DIR, "all_providers_v4.txt"), all_global_v4)
               write_list(os.path.join(OUTPUT_DIR, "all_providers_v6.txt"), all_global_v6)
+              log(f"  ✅ all_providers: {len(all_global_v4)} IPv4, {len(all_global_v6)} IPv6 (исключены WHITE и EXCLUDED)")
 
           if all_white_v4 or all_white_v6:
               write_list(os.path.join(OUTPUT_DIR, "all_white_providers.txt"), all_white_v4 | all_white_v6)
               write_list(os.path.join(OUTPUT_DIR, "all_white_providers_v4.txt"), all_white_v4)
               write_list(os.path.join(OUTPUT_DIR, "all_white_providers_v6.txt"), all_white_v6)
+              log(f"  ✅ all_white_providers: {len(all_white_v4)} IPv4, {len(all_white_v6)} IPv6 (исключены EXCLUDED)")
 
-          print("Все файлы успешно сгенерированы.")
+          log("Все файлы AS-префиксов успешно сгенерированы.")
           PYEOF
 
       - name: Commit results
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          echo "[$(date -u +'%H:%M:%S UTC')] === ЭТАП: Проверка и коммит изменений в репозиторий ==="
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add AS_IP-CIDR
 
           if git diff --cached --quiet; then
-            echo "Изменений не обнаружено. Пропускаем коммит."
+            echo "[$(date -u +'%H:%M:%S UTC')] Изменений не обнаружено. Пропускаем коммит."
             exit 0
           fi
 
@@ -265,6 +315,7 @@ jobs:
           git fetch origin "$GITHUB_REF_NAME"
           git rebase FETCH_HEAD
           git push origin "HEAD:$GITHUB_REF_NAME"
+          echo "[$(date -u +'%H:%M:%S UTC')] Изменения успешно отправлены в $GITHUB_REF_NAME."
 
   process-domains:
     name: Convert Domain Lists to Clash YAML (IP + V2Ray + Wildcard Support)
@@ -281,8 +332,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          echo "[$(date -u +'%H:%M:%S UTC')] === ЭТАП 1/4: Установка бинарного файла Mihomo ==="
           MIHOMO_VERSION=$(gh api repos/MetaCubeX/mihomo/releases/latest --jq .tag_name)
-          echo "Downloading mihomo ${MIHOMO_VERSION}..."
+          echo "[$(date -u +'%H:%M:%S UTC')] Скачивание mihomo ${MIHOMO_VERSION}..."
           curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz" | gunzip > /tmp/mihomo
           chmod +x /tmp/mihomo
           sudo mv /tmp/mihomo /usr/local/bin/mihomo
@@ -290,15 +342,25 @@ jobs:
 
       - name: 🔍 Process lists and convert to YAML / MRS
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import concurrent.futures
+          import datetime
           import ipaddress
           import os
           import re
           import subprocess
           import sys
+          import threading
           import time
           import urllib.request
+
+          LOG_LOCK = threading.Lock()
+
+          def log(msg, error=False):
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+              stream = sys.stderr if error else sys.stdout
+              with LOG_LOCK:
+                  print(f"[{ts} UTC] {msg}", file=stream, flush=True)
 
           OUTPUT_DIR = "output"
           os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -525,7 +587,11 @@ jobs:
                           raise RuntimeError(f"Failed to fetch {url}: {exc}") from exc
                       time.sleep(2 * attempt)
 
+          total_sources = len(SOURCES)
+          processed_sources = 0
+
           def process_source(item):
+              global processed_sources
               url, custom_name = item
               safe_name = sanitize_name(custom_name)
               content = fetch_url(url)
@@ -551,7 +617,10 @@ jobs:
                       domain_mrs_rules.append(f"  - {val}\n")
 
               if not yaml_rules:
-                  print(f"⚠️ Empty ruleset for {safe_name} ({url}) — skipping", file=sys.stderr)
+                  with LOG_LOCK:
+                      processed_sources += 1
+                      idx = processed_sources
+                  log(f"  ⚠️ [{idx}/{total_sources}] Пустой список для {safe_name} ({url}) — пропуск", error=True)
                   return None
 
               yaml_path = os.path.join(OUTPUT_DIR, f"{safe_name}.yaml")
@@ -560,6 +629,7 @@ jobs:
                   f.writelines(yaml_rules)
 
               entries = [f"- {safe_name}.yaml ({human_size(yaml_path)}, {len(yaml_rules)} rules)"]
+              mrs_tags = []
 
               if ip_mrs_rules:
                   tmp_ip = os.path.join(OUTPUT_DIR, f"{safe_name}-ipcidr-temp.yaml")
@@ -574,8 +644,9 @@ jobs:
                   os.remove(tmp_ip)
                   if res.returncode == 0:
                       entries.append(f"- {safe_name}-ipcidr.mrs ({human_size(out_ip)})")
+                      mrs_tags.append("ipcidr.mrs")
                   else:
-                      print(f"⚠️ Failed {safe_name}-ipcidr.mrs: {res.stderr.strip()}", file=sys.stderr)
+                      log(f"  ⚠️ Ошибка конвертации {safe_name}-ipcidr.mrs: {res.stderr.strip()}", error=True)
 
               if domain_mrs_rules:
                   tmp_dom = os.path.join(OUTPUT_DIR, f"{safe_name}-domain-temp.yaml")
@@ -590,12 +661,18 @@ jobs:
                   os.remove(tmp_dom)
                   if res.returncode == 0:
                       entries.append(f"- {safe_name}.mrs ({human_size(out_dom)})")
+                      mrs_tags.append("domain.mrs")
                   else:
-                      print(f"⚠️ Failed {safe_name}.mrs: {res.stderr.strip()}", file=sys.stderr)
+                      log(f"  ⚠️ Ошибка конвертации {safe_name}.mrs: {res.stderr.strip()}", error=True)
 
-              print(f"✅ {safe_name}: {len(yaml_rules)} rules")
+              with LOG_LOCK:
+                  processed_sources += 1
+                  idx = processed_sources
+              mrs_info = f" [{', '.join(mrs_tags)}]" if mrs_tags else ""
+              log(f"  ✅ [{idx}/{total_sources}] {safe_name}: {len(yaml_rules)} правил{mrs_info}")
               return safe_name, entries
 
+          log(f"=== ЭТАП 2/4: Загрузка и конвертация {total_sources} списков в YAML и MRS ===")
           results = []
           with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
               futures = [pool.submit(process_source, item) for item in SOURCES]
@@ -610,13 +687,14 @@ jobs:
               for _, entries in results:
                   for line in entries:
                       f.write(line + "\n")
+          log(f"Сформированы release_notes.md для {len(results)} списков.")
           PYEOF
 
       - name: 📤 Create GitHub Release, Upload Assets, and Prune Old Releases
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import datetime
           import glob
           import http.client
@@ -627,6 +705,17 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
+
+          def log(msg, error=False):
+              ts = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S")
+              stream = sys.stderr if error else sys.stdout
+              print(f"[{ts} UTC] {msg}", file=stream, flush=True)
+
+          def human_bytes(size):
+              for unit in ("B", "KiB", "MiB", "GiB"):
+                  if size < 1024 or unit == "GiB":
+                      return f"{size:.1f}{unit}" if unit != "B" else f"{size}B"
+                  size /= 1024.0
 
           token = os.environ["GITHUB_TOKEN"]
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -657,18 +746,19 @@ jobs:
                       if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
                           retry_after = int(exc.headers.get("Retry-After", 0))
                           wait = max(retry_after, 5 * attempt)
-                          print(f"⚠️ API {method} {path}: HTTP {exc.code}, retry in {wait}s...", file=sys.stderr)
+                          log(f"  ⚠️ API {method} {path}: HTTP {exc.code}, повтор через {wait}с...", error=True)
                           time.sleep(wait)
                           continue
                       raise
                   except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
                       if attempt < retries:
                           wait = 5 * attempt
-                          print(f"⚠️ API {method} {path}: {exc}, retry in {wait}s...", file=sys.stderr)
+                          log(f"  ⚠️ API {method} {path}: {exc}, повтор через {wait}с...", error=True)
                           time.sleep(wait)
                           continue
                       raise
 
+          log(f"=== ЭТАП 3/4: Создание релиза {release_tag} и загрузка файлов ===")
           release = api_request(
               "POST",
               f"/repos/{repo}/releases",
@@ -687,7 +777,8 @@ jobs:
           upload_path = parsed_upload.path
 
           files = sorted(glob.glob("output/*.yaml") + glob.glob("output/*.mrs"))
-          print(f"Created release {release_tag} (ID: {release_id}). Uploading {len(files)} files...")
+          total_files = len(files)
+          log(f"Релиз {release_tag} создан (ID: {release_id}). Начинаем загрузку {total_files} файлов...")
 
           def delete_existing_asset(filename):
               assets = api_request("GET", f"/repos/{repo}/releases/{release_id}/assets?per_page=100")
@@ -720,6 +811,8 @@ jobs:
                       resp_body = resp.read().decode("utf-8", errors="ignore")
 
                       if resp.status == 201:
+                          if idx % 15 == 0 or idx == total_files:
+                              log(f"  ⬆️ [{idx}/{total_files}] Загружен {filename} ({human_bytes(len(payload))})")
                           break
                       if resp.status == 422 and "already_exists" in resp_body:
                           delete_existing_asset(filename)
@@ -727,30 +820,32 @@ jobs:
 
                       retry_after = int(resp.getheader("Retry-After", 0))
                       wait = max(retry_after, 10 * attempt)
-                      print(f"⚠️ [{idx}/{len(files)}] {filename}: HTTP {resp.status}, retry in {wait}s...", file=sys.stderr)
+                      log(f"  ⚠️ [{idx}/{total_files}] {filename}: HTTP {resp.status}, повтор через {wait}с...", error=True)
                       conn.close()
                       conn = http.client.HTTPSConnection(upload_host, timeout=60)
                       time.sleep(wait)
                   except (http.client.HTTPException, OSError) as exc:
                       wait = 5 * attempt
-                      print(f"⚠️ [{idx}/{len(files)}] {filename}: {exc}, retry in {wait}s...", file=sys.stderr)
+                      log(f"  ⚠️ [{idx}/{total_files}] {filename}: {exc}, повтор через {wait}с...", error=True)
                       conn.close()
                       conn = http.client.HTTPSConnection(upload_host, timeout=60)
                       time.sleep(wait)
               else:
-                  print(f"❌ Failed to upload {filename} after 5 attempts", file=sys.stderr)
+                  log(f"  ❌ Не удалось загрузить {filename} после 5 попыток", error=True)
                   sys.exit(1)
 
               time.sleep(0.25)
 
           conn.close()
-          print(f"✅ Uploaded all {len(files)} assets to {release_tag}.")
+          log(f"✅ Все {total_files} файлов успешно загружены в {release_tag}.")
 
+          log("=== ЭТАП 4/4: Очистка устаревших релизов (оставляем 2 последних) ===")
           try:
               all_releases = []
               page = 1
               per_page = 15
               while True:
+                  log(f"  Запрос списка релизов (страница {page})...")
                   batch = api_request("GET", f"/repos/{repo}/releases?per_page={per_page}&page={page}")
                   if not batch:
                       break
@@ -761,7 +856,10 @@ jobs:
                   time.sleep(0.25)
 
               all_releases.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-              for old in all_releases[2:]:
+              to_delete = all_releases[2:]
+              log(f"Найдено релизов: {len(all_releases)}. Будет удалено устаревших: {len(to_delete)}.")
+
+              for old in to_delete:
                   old_id = old["id"]
                   old_tag = old.get("tag_name", "")
                   try:
@@ -772,14 +870,17 @@ jobs:
                           except urllib.error.HTTPError as e:
                               if e.code not in (404, 422):
                                   raise
-                      print(f"🗑️ Deleted old release {old_tag} (ID: {old_id})")
+                      log(f"  🗑️ Удалён старый релиз {old_tag} (ID: {old_id})")
                       time.sleep(0.25)
                   except Exception as exc:
-                      print(f"⚠️ Failed to delete old release {old_tag} (ID: {old_id}): {exc}", file=sys.stderr)
+                      log(f"  ⚠️ Не удалось удалить релиз {old_tag} (ID: {old_id}): {exc}", error=True)
           except Exception as exc:
-              print(f"⚠️ Skipping old release cleanup due to API error: {exc}", file=sys.stderr)
+              log(f"  ⚠️ Пропуск очистки релизов из-за ошибки API: {exc}", error=True)
           PYEOF
 
       - name: 🗑️ Cleanup
         if: always()
-        run: rm -rf output/ release_notes.md
+        run: |
+          echo "[$(date -u +'%H:%M:%S UTC')] Очистка временных директорий..."
+          rm -rf output/ release_notes.md
+          echo "[$(date -u +'%H:%M:%S UTC')] Готово."
