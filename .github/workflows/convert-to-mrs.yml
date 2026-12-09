@@ -163,6 +163,8 @@ jobs:
           )
           WILDCARD_META_RE = re.compile(r"[\^\$\[\]\{\}\+\|\?]")
           TLD_END_RE = re.compile(r"\.[a-z]{2,}\$?$")
+          # Rejects headers/garbage lines (spaces, colons, non-domain chars) before Mihomo MRS conversion
+          VALID_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9._*-]+$")
 
           def human_size(path):
               size = os.path.getsize(path)
@@ -195,6 +197,9 @@ jobs:
               p = p.replace(r"\.", ".")
               return p if p.startswith("*.") else f"*.{p}"
 
+          def valid_domain_val(val):
+              return bool(val) and bool(VALID_DOMAIN_RE.match(val)) and "." in val and val.strip(".*") != ""
+
           def parse_line(raw):
               line = raw.split("#", 1)[0].strip()
               if not line or "://" in line:
@@ -214,16 +219,22 @@ jobs:
               if line.startswith("domain:"):
                   dom = line[7:].strip()
                   if dom.startswith("*."):
-                      return "DOMAIN-SUFFIX", dom[2:]
+                      val = dom[2:]
+                      return ("DOMAIN-SUFFIX", val) if valid_domain_val(val) else None
                   if dom.endswith("*"):
-                      return "DOMAIN-KEYWORD", dom[:-1]
-                  return "DOMAIN-SUFFIX", dom
+                      val = dom[:-1]
+                      return ("DOMAIN-KEYWORD", val) if val else None
+                  return ("DOMAIN-SUFFIX", dom) if valid_domain_val(dom) else None
               if line.startswith("full:"):
-                  return "DOMAIN-SUFFIX", line[5:].strip()
+                  dom = line[5:].strip()
+                  return ("DOMAIN-SUFFIX", dom) if valid_domain_val(dom) else None
               if line.startswith("regexp:"):
                   rx = line[7:].strip()
+                  if not rx:
+                      return None
                   if can_convert_to_wildcard(rx):
-                      return "DOMAIN-WILDCARD", convert_to_wildcard(rx)
+                      wc = convert_to_wildcard(rx)
+                      return ("DOMAIN-WILDCARD", wc) if valid_domain_val(wc) else None
                   return "DOMAIN-REGEX", rx.replace("\\", "\\\\")
 
               # 3. Auto regex / wildcard detection
@@ -231,7 +242,8 @@ jobs:
                   any(c in line for c in "+*?") and TLD_END_RE.search(line)
               ):
                   if can_convert_to_wildcard(line):
-                      return "DOMAIN-WILDCARD", convert_to_wildcard(line)
+                      wc = convert_to_wildcard(line)
+                      return ("DOMAIN-WILDCARD", wc) if valid_domain_val(wc) else None
                   rx = line.replace("\\", "\\\\")
                   if not rx.startswith("^") and not rx.endswith("$"):
                       rx = f"^{rx}$"
@@ -239,12 +251,15 @@ jobs:
 
               # 4. Plain domain
               if line.startswith("*."):
-                  return "DOMAIN-SUFFIX", line[2:]
+                  val = line[2:]
+                  return ("DOMAIN-SUFFIX", val) if valid_domain_val(val) else None
               if line.startswith("*"):
-                  return "DOMAIN-SUFFIX", line.lstrip("*")
+                  val = line.lstrip("*")
+                  return ("DOMAIN-SUFFIX", val) if valid_domain_val(val) else None
               if line.endswith("*"):
-                  return "DOMAIN-KEYWORD", line[:-1]
-              return "DOMAIN-SUFFIX", line
+                  val = line[:-1]
+                  return ("DOMAIN-KEYWORD", val) if val and VALID_DOMAIN_RE.match(val) else None
+              return ("DOMAIN-SUFFIX", line) if valid_domain_val(line) else None
 
           def fetch_url(url, retries=3):
               req = urllib.request.Request(url, headers={"User-Agent": "clash-rules-builder/1.0"})
@@ -282,8 +297,10 @@ jobs:
                   elif rtype == "DOMAIN-WILDCARD":
                       domain_mrs_rules.append(f"  - {val}\n")
 
+              # Skip temporarily empty upstream lists instead of failing the entire workflow
               if not yaml_rules:
-                  raise RuntimeError(f"Empty ruleset for {safe_name} ({url})")
+                  print(f"⚠️ Empty ruleset for {safe_name} ({url}) — skipping", file=sys.stderr)
+                  return None
 
               yaml_path = os.path.join(OUTPUT_DIR, f"{safe_name}.yaml")
               with open(yaml_path, "w", encoding="utf-8") as f:
@@ -333,7 +350,9 @@ jobs:
           with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
               futures = [pool.submit(process_source, item) for item in SOURCES]
               for fut in concurrent.futures.as_completed(futures):
-                  results.append(fut.result())
+                  res = fut.result()
+                  if res:
+                      results.append(res)
 
           results.sort(key=lambda x: x[0])
           with open("release_notes.md", "w", encoding="utf-8") as f:
