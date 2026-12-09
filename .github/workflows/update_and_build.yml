@@ -23,6 +23,7 @@ jobs:
       - name: Fetch prefixes for AS list
         run: |
           python3 - << 'PYEOF'
+          import bisect
           import concurrent.futures
           import ipaddress
           import json
@@ -136,9 +137,9 @@ jobs:
                           try:
                               net = ipaddress.ip_network(p, strict=False)
                               if net.version == 4:
-                                  v4.add(str(net))
+                                  v4.add(net)
                               else:
-                                  v6.add(str(net))
+                                  v6.add(net)
                           except ValueError:
                               continue
                       return asn, v4, v6, True
@@ -148,13 +149,53 @@ jobs:
                           return asn, set(), set(), False
                       time.sleep(2 * attempt)
 
-          def write_list(path, items):
+          def write_list(path, nets):
               with open(path, "w", encoding="utf-8") as f:
-                  if items:
-                      f.write("\n".join(sorted(items)) + "\n")
+                  if nets:
+                      f.write("\n".join(sorted(str(n) for n in nets)) + "\n")
 
-          unique_asns = set()
-          for raw in (*AS_GROUPS.values(), *WHITE_AS_GROUPS.values()):
+          def subtract_networks(global_nets, white_nets):
+              if not global_nets or not white_nets:
+                  return set(global_nets)
+
+              collapsed_white = list(ipaddress.collapse_addresses(white_nets))
+              white_starts = [w.network_address for w in collapsed_white]
+              result = set()
+
+              for net in global_nets:
+                  idx = bisect.bisect_right(white_starts, net.network_address)
+                  if idx > 0:
+                      idx -= 1
+
+                  pending = [net]
+                  while idx < len(collapsed_white) and collapsed_white[idx].network_address <= net.broadcast_address:
+                      w = collapsed_white[idx]
+                      idx += 1
+                      if w.broadcast_address < net.network_address:
+                          continue
+
+                      next_pending = []
+                      for p in pending:
+                          if w.supernet_of(p) or w == p:
+                              continue
+                          elif p.supernet_of(w):
+                              next_pending.extend(p.address_exclude(w))
+                          else:
+                              next_pending.append(p)
+                      pending = next_pending
+                      if not pending:
+                          break
+
+                  result.update(pending)
+
+              return result
+
+          white_asns = set()
+          for raw in WHITE_AS_GROUPS.values():
+              white_asns.update(raw.split())
+
+          unique_asns = set(white_asns)
+          for raw in AS_GROUPS.values():
               unique_asns.update(raw.split())
 
           print(f"Уникальных ASN для скачивания: {len(unique_asns)}")
@@ -164,6 +205,12 @@ jobs:
               for asn, v4, v6, ok in pool.map(fetch_asn, sorted(unique_asns)):
                   asn_cache[asn] = (v4, v6, ok)
 
+          all_white_v4, all_white_v6 = set(), set()
+          for asn in white_asns:
+              v4, v6, _ = asn_cache[asn]
+              all_white_v4.update(v4)
+              all_white_v6.update(v6)
+
           all_global_v4, all_global_v6 = set(), set()
 
           for group, raw_asns in AS_GROUPS.items():
@@ -172,6 +219,10 @@ jobs:
                   v4, v6, _ = asn_cache[asn]
                   g_v4.update(v4)
                   g_v6.update(v6)
+                  # Exclude ASNs present in WHITE_AS_GROUPS (e.g. overlapping ASNs in ggc_ru) from all_providers*
+                  if group not in EXCLUDED_GROUPS and asn not in white_asns:
+                      all_global_v4.update(v4)
+                      all_global_v6.update(v6)
 
               if g_v4 or g_v6:
                   write_list(os.path.join(OUTPUT_DIR, f"{group}_all.txt"), g_v4 | g_v6)
@@ -180,21 +231,14 @@ jobs:
               else:
                   print(f"  [ВНИМАНИЕ] Группа {group} пуста — старые файлы сохранены", file=sys.stderr)
 
-              if group not in EXCLUDED_GROUPS:
-                  all_global_v4.update(g_v4)
-                  all_global_v6.update(g_v6)
+          # Guarantee zero IP/CIDR overlap with WHITE_AS_GROUPS in all_providers*
+          all_global_v4 = subtract_networks(all_global_v4, all_white_v4)
+          all_global_v6 = subtract_networks(all_global_v6, all_white_v6)
 
           if all_global_v4 or all_global_v6:
               write_list(os.path.join(OUTPUT_DIR, "all_providers.txt"), all_global_v4 | all_global_v6)
               write_list(os.path.join(OUTPUT_DIR, "all_providers_v4.txt"), all_global_v4)
               write_list(os.path.join(OUTPUT_DIR, "all_providers_v6.txt"), all_global_v6)
-
-          all_white_v4, all_white_v6 = set(), set()
-          for group, raw_asns in WHITE_AS_GROUPS.items():
-              for asn in raw_asns.split():
-                  v4, v6, _ = asn_cache[asn]
-                  all_white_v4.update(v4)
-                  all_white_v6.update(v6)
 
           if all_white_v4 or all_white_v6:
               write_list(os.path.join(OUTPUT_DIR, "all_white_providers.txt"), all_white_v4 | all_white_v6)
@@ -591,7 +635,7 @@ jobs:
           with open("release_notes.md", "r", encoding="utf-8") as f:
               notes = f.read()
 
-          def api_request(method, path, body=None):
+          def api_request(method, path, body=None, retries=5):
               url = f"https://api.github.com{path}"
               data = json.dumps(body).encode("utf-8") if body is not None else None
               headers = {
@@ -602,10 +646,28 @@ jobs:
               }
               if data is not None:
                   headers["Content-Type"] = "application/json"
-              req = urllib.request.Request(url, data=data, headers=headers, method=method)
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  raw = resp.read().decode("utf-8")
-                  return json.loads(raw) if raw else {}
+
+              for attempt in range(1, retries + 1):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=45) as resp:
+                          raw = resp.read().decode("utf-8")
+                          return json.loads(raw) if raw else {}
+                  except urllib.error.HTTPError as exc:
+                      if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
+                          retry_after = int(exc.headers.get("Retry-After", 0))
+                          wait = max(retry_after, 5 * attempt)
+                          print(f"⚠️ API {method} {path}: HTTP {exc.code}, retry in {wait}s...", file=sys.stderr)
+                          time.sleep(wait)
+                          continue
+                      raise
+                  except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
+                      if attempt < retries:
+                          wait = 5 * attempt
+                          print(f"⚠️ API {method} {path}: {exc}, retry in {wait}s...", file=sys.stderr)
+                          time.sleep(wait)
+                          continue
+                      raise
 
           release = api_request(
               "POST",
@@ -684,34 +746,38 @@ jobs:
           conn.close()
           print(f"✅ Uploaded all {len(files)} assets to {release_tag}.")
 
-          # Keep the current release and 1 previous release; delete older releases and their tags
-          all_releases = []
-          page = 1
-          while True:
-              batch = api_request("GET", f"/repos/{repo}/releases?per_page=100&page={page}")
-              if not batch:
-                  break
-              all_releases.extend(r for r in batch if not r.get("draft"))
-              if len(batch) < 100:
-                  break
-              page += 1
-
-          all_releases.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-          for old in all_releases[2:]:
-              old_id = old["id"]
-              old_tag = old.get("tag_name", "")
-              try:
-                  api_request("DELETE", f"/repos/{repo}/releases/{old_id}")
-                  if old_tag:
-                      try:
-                          api_request("DELETE", f"/repos/{repo}/git/refs/tags/{urllib.parse.quote(old_tag, safe='')}")
-                      except urllib.error.HTTPError as e:
-                          if e.code not in (404, 422):
-                              raise
-                  print(f"🗑️ Deleted old release {old_tag} (ID: {old_id})")
+          try:
+              all_releases = []
+              page = 1
+              per_page = 15
+              while True:
+                  batch = api_request("GET", f"/repos/{repo}/releases?per_page={per_page}&page={page}")
+                  if not batch:
+                      break
+                  all_releases.extend(r for r in batch if not r.get("draft"))
+                  if len(batch) < per_page:
+                      break
+                  page += 1
                   time.sleep(0.25)
-              except Exception as exc:
-                  print(f"⚠️ Failed to delete old release {old_tag} (ID: {old_id}): {exc}", file=sys.stderr)
+
+              all_releases.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+              for old in all_releases[2:]:
+                  old_id = old["id"]
+                  old_tag = old.get("tag_name", "")
+                  try:
+                      api_request("DELETE", f"/repos/{repo}/releases/{old_id}")
+                      if old_tag:
+                          try:
+                              api_request("DELETE", f"/repos/{repo}/git/refs/tags/{urllib.parse.quote(old_tag, safe='')}")
+                          except urllib.error.HTTPError as e:
+                              if e.code not in (404, 422):
+                                  raise
+                      print(f"🗑️ Deleted old release {old_tag} (ID: {old_id})")
+                      time.sleep(0.25)
+                  except Exception as exc:
+                      print(f"⚠️ Failed to delete old release {old_tag} (ID: {old_id}): {exc}", file=sys.stderr)
+          except Exception as exc:
+              print(f"⚠️ Skipping old release cleanup due to API error: {exc}", file=sys.stderr)
           PYEOF
 
       - name: 🗑️ Cleanup
