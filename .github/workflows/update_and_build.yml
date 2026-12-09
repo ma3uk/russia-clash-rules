@@ -568,7 +568,7 @@ jobs:
                       f.write(line + "\n")
           PYEOF
 
-      - name: 📤 Create GitHub Release and Upload Assets
+      - name: 📤 Create GitHub Release, Upload Assets, and Prune Old Releases
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -634,7 +634,6 @@ jobs:
                       api_request("DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
                       break
 
-          # Single persistent Keep-Alive connection avoids per-file gh CLI overhead and parallel burst 403s
           conn = http.client.HTTPSConnection(upload_host, timeout=60)
 
           for idx, filepath in enumerate(files, 1):
@@ -680,11 +679,39 @@ jobs:
                   print(f"❌ Failed to upload {filename} after 5 attempts", file=sys.stderr)
                   sys.exit(1)
 
-              # Minimal sequential pacing to stay under GitHub secondary rate limits
               time.sleep(0.25)
 
           conn.close()
           print(f"✅ Uploaded all {len(files)} assets to {release_tag}.")
+
+          # Keep the current release and 1 previous release; delete older releases and their tags
+          all_releases = []
+          page = 1
+          while True:
+              batch = api_request("GET", f"/repos/{repo}/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              all_releases.extend(r for r in batch if not r.get("draft"))
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          all_releases.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+          for old in all_releases[2:]:
+              old_id = old["id"]
+              old_tag = old.get("tag_name", "")
+              try:
+                  api_request("DELETE", f"/repos/{repo}/releases/{old_id}")
+                  if old_tag:
+                      try:
+                          api_request("DELETE", f"/repos/{repo}/git/refs/tags/{urllib.parse.quote(old_tag, safe='')}")
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (404, 422):
+                              raise
+                  print(f"🗑️ Deleted old release {old_tag} (ID: {old_id})")
+                  time.sleep(0.25)
+              except Exception as exc:
+                  print(f"⚠️ Failed to delete old release {old_tag} (ID: {old_id}): {exc}", file=sys.stderr)
           PYEOF
 
       - name: 🗑️ Cleanup
