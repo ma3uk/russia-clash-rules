@@ -421,7 +421,6 @@ jobs:
               ("https://raw.githubusercontent.com/dibdot/DoH-IP-blocklists/refs/heads/master/doh-domains.txt", "doh-dns-domains"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/ggc_ru_all.txt", "ggc-ru"),
               ("https://raw.githubusercontent.com/runetfreedom/russia-blocked-geoip/refs/heads/release/text/ru.txt", "ru-ip"),
-              ("https://raw.githubusercontent.com/ma3uk/russia-as-ip-cidr/refs/heads/data/detailed/isp_local/isp_local_all.txt", "ru-isp-local"),
               ("https://raw.githubusercontent.com/ma3uk/russia-as-ip-cidr/refs/heads/data/detailed/business_other/business_other_all.txt", "ru-business-other"),
               ("https://raw.githubusercontent.com/ma3uk/russia-as-ip-cidr/refs/heads/data/detailed/cloud_cdn/cloud_cdn_all.txt", "ru-cloud-cdn"),
               ("https://raw.githubusercontent.com/ma3uk/russia-as-ip-cidr/refs/heads/data/detailed/education_uni/education_uni_all.txt", "ru-education-uni"),
