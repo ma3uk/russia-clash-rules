@@ -394,7 +394,6 @@ jobs:
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/bunnyway_all.txt", "bunnyway"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/g-core_all.txt", "gcore"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/zenlayer_all.txt", "zenlayer"),
-              ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/cloudru_all.txt", "cloudru"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/facebook_all.txt", "facebook"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/nforce_all.txt", "nforce"),
               ("https://raw.githubusercontent.com/ma3uk/russia-clash-rules/refs/heads/main/AS_IP-CIDR/m247_all.txt", "m247"),
